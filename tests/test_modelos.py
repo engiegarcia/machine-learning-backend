@@ -150,6 +150,32 @@ def test_pronostico_del_mes_siguiente(pn):
     assert 0.5 < p.consumo / p.ultimo_consumo < 1.5
 
 
+def test_explicacion_del_pronostico(pn):
+    svr = pronostico.entrenar(car.supervisado(pn), {"C": 1, "epsilon": 0.1}, nombre="SVR")
+    x = pronostico.filas_siguiente(pn, {"200101": 31.0}).loc[["200101"]]
+    serie = pn[pn["UBIGEO"] == "200101"]
+    e = pronostico.explicar(svr, serie, x)
+    en = {v.variable: v for v in e.entradas}
+    assert [v.variable for v in e.entradas] == car.entradas(2)
+    # Cada entrada numérica se recalcula a partir de los datos del distrito que declara.
+    (_, a), (_, b) = en["dl_prev"].origen
+    assert en["dl_prev"].valor == pytest.approx(np.log(b / a))
+    assert [p for p, _ in en["dl_prev"].origen] == ["202601", "202602"]
+    (p0, a), (p1, b) = en["dl_seas"].origen
+    assert (p0, p1) == ("202502", "202503")
+    assert en["dl_seas"].valor == pytest.approx(np.log(b / a))
+    (_, d0), (p1, d1) = en["dias_ratio"].origen
+    assert p1 == "202603" and d1 == 31.0 and en["dias_ratio"].valor == pytest.approx(31.0 / d0)
+    assert en["log_n"].valor == pytest.approx(np.log(en["log_n"].origen[0][1]))
+    assert en["mes"].categorica and en["mes"].valor == 3 and en["mes"].origen == []
+    assert en["PROV_N"].valor == "PIURA" and isinstance(en["grupo"].valor, int)
+    # La salida es la del modelo: el pronóstico en kWh es el último consumo × exp(salida).
+    p = pronostico.pronosticar(svr, x)[0]
+    assert p.consumo == pytest.approx(p.ultimo_consumo * np.exp(e.salida))
+    with pytest.raises(ValueError):
+        pronostico.explicar(svr, serie, pronostico.filas_siguiente(pn))
+
+
 @pytest.mark.parametrize(
     ("p", "s"), [("202610", "202611"), ("202612", "202701"), ("202501", "202502")]
 )

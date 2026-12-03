@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import numpy as np
 import pytest
 
 
@@ -96,3 +97,37 @@ def test_pronostico(client):
     assert base["dias_supuestos"] == pytest.approx(base["dias_ultimo"])
     assert mas_dias["dias_supuestos"] == 33 and len(base["supuestos"]) == 2
     assert client.get("/api/pronostico/200101", params={"dias": 5}).status_code == 422
+
+
+def test_explicacion_del_pronostico(client):
+    assert all(p["explicacion"] is None for p in client.get("/api/pronostico").json())
+    base = client.get("/api/pronostico/200101").json()
+    e = base["explicacion"]
+    assert e["modelo"] == "SVR"
+    assert e["hiperparametros"] == {"kernel": "rbf", "C": 1, "epsilon": 0.1}
+    assert [x["variable"] for x in e["entradas"]] == [
+        "dl_prev", "dl_seas", "dias_ratio", "log_n", "p_cero_lag1", "mes", "PROV_N", "grupo"
+    ]  # fmt: skip
+    assert e["factor"] == pytest.approx(np.exp(e["salida"]))
+    assert base["consumo"] == pytest.approx(base["ultimo_consumo"] * e["factor"])
+    assert e["entrenamiento"] == {
+        "filas": 1638,
+        "distritos": 78,
+        "desde": "202502",
+        "hasta": "202610",
+    }
+    pr = e["prueba"]
+    assert pr["mae_modelo"] == pytest.approx(3.155, abs=5e-4)
+    assert pr["mae_ingenuo"] == pytest.approx(4.293, abs=5e-4)
+    assert pr["entrenamiento_filas"] == 858 and pr["filas"] == 780 and pr["meses_distrito"] == 10
+    prueba = client.get("/api/distritos/200101").json()["prueba_2026"]
+    mae = np.mean([abs(q["pronostico"] - q["real"]) for q in prueba])
+    assert pr["mae_distrito"] == pytest.approx(mae)
+    imp = {x["variable"]: x["importancia"] for x in e["entradas"]}
+    assert max(imp, key=imp.get) == "dias_ratio"
+    # Con otros días facturados cambia la razón de días y la salida del modelo.
+    e33 = client.get("/api/pronostico/200101", params={"dias": 33}).json()["explicacion"]
+    razon = next(x for x in e33["entradas"] if x["variable"] == "dias_ratio")
+    assert razon["origen"][1] == {"periodo": "202611", "valor": 33.0}
+    assert razon["valor"] == pytest.approx(33 / base["dias_ultimo"])
+    assert e33["salida"] > e["salida"]
