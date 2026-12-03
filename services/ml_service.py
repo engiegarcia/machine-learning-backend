@@ -64,13 +64,75 @@ class MLService:
         params = dict(self.r["c2B"][self.r["mejor"]]["params"])
         if settings.arboles_pronostico and "n_estimators" in params:
             params["n_estimators"] = settings.arboles_pronostico
+        sup = car.supervisado(self.pn)
         self.modelo = pronostico.entrenar(
-            car.supervisado(self.pn), params, n_jobs=settings.n_jobs, nombre=self.r["mejor"]
+            sup, params, n_jobs=settings.n_jobs, nombre=self.r["mejor"]
         )
+        self._preparar_explicacion(sup, params)
         self._siguiente = pronostico.filas_siguiente(self.pn)
         self._atipicos = {(a["ubigeo"], a["periodo"]) for a in self.r["dbscan_atipicos"]}
         self._real_b = np.array([q["y"] for q in self.r["pred_B"]])
         logger.info("Modelo de pronóstico entrenado", extra={"params": params})
+
+    def _preparar_explicacion(self, sup: pd.DataFrame, params: dict[str, Any]) -> None:
+        """Datos fijos de la explicación del pronóstico: modelo, entrenamiento y prueba 2026."""
+        r, nb = self.r, self.r["n_B"]
+        reg = self.modelo.named_steps["m"]
+        ajustes = getattr(reg, "regressor", reg).get_params()
+        self._hiper = {k: ajustes[k] for k in ("kernel", *params) if ajustes.get(k) is not None}
+        self._entrenamiento = s.EntrenamientoModelo(
+            filas=len(sup),
+            distritos=int(sup["UBIGEO"].nunique()),
+            desde=str(sup["PERIODO"].min()),
+            hasta=str(sup["PERIODO"].max()),
+        )
+        pb = pd.DataFrame(r["pred_B"])
+        err = pb.assign(
+            modelo=(pb["pred"] - pb["y"]).abs(), ingenuo=(pb["pred_ingenuo"] - pb["y"]).abs()
+        ).groupby("UBIGEO")[["modelo", "ingenuo"]]
+        self._mae_distrito = err.mean()
+        self._meses_distrito = err.size()
+        self._importancia = {i["variable"]: i["media"] for i in r["importancia"]}
+        self._prueba = {
+            "entrenamiento_filas": nb["train"],
+            "entrenamiento_desde": nb["periodos_train"][0],
+            "entrenamiento_hasta": nb["periodos_train"][1],
+            "filas": nb["test"],
+            "desde": nb["periodos_test"][0],
+            "hasta": nb["periodos_test"][1],
+            "mae_modelo": r["c2B"][r["mejor"]]["test"]["MAE"],
+            "mae_ingenuo": r["c2B"]["Ingenuo (mes anterior)"]["test"]["MAE"],
+        }
+
+    def _explicacion(self, ubigeo: str, x: pd.DataFrame) -> s.Explicacion:
+        e = pronostico.explicar(self.modelo, self.pn[self.pn["UBIGEO"] == ubigeo], x)
+        tiene = ubigeo in self._mae_distrito.index
+        return s.Explicacion(
+            modelo=self.r["mejor"],
+            hiperparametros=self._hiper,
+            objetivo="ln(consumo del mes / consumo del mes anterior)",
+            entradas=[
+                s.EntradaModelo(
+                    variable=en.variable,
+                    categorica=en.categorica,
+                    valor=en.valor,
+                    origen=[s.ValorOrigen(periodo=p, valor=v) for p, v in en.origen],
+                    importancia=self._importancia.get(en.variable),
+                )
+                for en in e.entradas
+            ],
+            salida=e.salida,
+            factor=float(np.exp(e.salida)),
+            entrenamiento=self._entrenamiento,
+            prueba=s.PruebaModelo(
+                **self._prueba,
+                mae_distrito=float(self._mae_distrito.at[ubigeo, "modelo"]) if tiene else None,
+                mae_ingenuo_distrito=(
+                    float(self._mae_distrito.at[ubigeo, "ingenuo"]) if tiene else None
+                ),
+                meses_distrito=int(self._meses_distrito.get(ubigeo, 0)),
+            ),
+        )
 
     # ------------------------------------------------------------------ consultas
     def health_check(self) -> bool:
@@ -322,9 +384,13 @@ class MLService:
     def pronostico(self, ubigeo: str, dias: float | None = None) -> s.PronosticoResponse:
         self._validar(ubigeo)
         x = pronostico.filas_siguiente(self.pn, {ubigeo: dias}) if dias else self._siguiente
-        p = pronostico.pronosticar(self.modelo, x.loc[[ubigeo]])[0]
+        fila = x.loc[[ubigeo]]
+        p = pronostico.pronosticar(self.modelo, fila)[0]
         return s.PronosticoResponse(
-            **p.__dict__, distrito=self.nombres.at[ubigeo, "DIST_N"], supuestos=SUPUESTOS
+            **p.__dict__,
+            distrito=self.nombres.at[ubigeo, "DIST_N"],
+            supuestos=SUPUESTOS,
+            explicacion=self._explicacion(ubigeo, fila),
         )
 
     def pronosticos(self) -> list[s.PronosticoResponse]:

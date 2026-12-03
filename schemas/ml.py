@@ -72,6 +72,65 @@ class PuntoPrueba(BaseModel):
     ingenuo: float
 
 
+class ValorOrigen(BaseModel):
+    periodo: str
+    valor: float
+
+
+class EntradaModelo(BaseModel):
+    variable: str = Field(examples=["dias_ratio"])
+    categorica: bool
+    valor: int | float | str = Field(
+        description="Valor que recibe el modelo, antes de estandarizar (numéricas) o codificar "
+        "one-hot (categóricas)"
+    )
+    origen: list[ValorOrigen] = Field(
+        description="Datos del distrito de los que se calcula: kWh por suministro activo, días "
+        "facturados, suministros o proporción de recibos en cero (vacío en las categóricas)"
+    )
+    importancia: float | None = Field(
+        description="Aumento del MAE (kWh) al permutar la variable en la prueba temporal 2026"
+    )
+
+
+class EntrenamientoModelo(BaseModel):
+    filas: int = Field(description="Distrito-meses con todos los rezagos")
+    distritos: int
+    desde: str
+    hasta: str
+
+
+class PruebaModelo(BaseModel):
+    """Prueba temporal 2026 (corrida 2, esquema B): entrenado hasta 2025, evaluado en 2026."""
+
+    entrenamiento_filas: int
+    entrenamiento_desde: str
+    entrenamiento_hasta: str
+    filas: int
+    desde: str
+    hasta: str
+    mae_modelo: float
+    mae_ingenuo: float
+    mae_distrito: float | None
+    mae_ingenuo_distrito: float | None
+    meses_distrito: int
+
+
+class Explicacion(BaseModel):
+    """Cómo obtiene el modelo el pronóstico de un distrito."""
+
+    modelo: str
+    hiperparametros: dict[str, int | float | str]
+    objetivo: str = Field(description="Lo que predice el modelo")
+    entradas: list[EntradaModelo]
+    salida: float = Field(
+        description="Salida del modelo: ln(consumo del mes / consumo del último mes)"
+    )
+    factor: float = Field(description="exp(salida); consumo = último consumo × factor")
+    entrenamiento: EntrenamientoModelo
+    prueba: PruebaModelo
+
+
 class PronosticoResponse(BaseModel):
     ubigeo: str
     distrito: str
@@ -83,6 +142,10 @@ class PronosticoResponse(BaseModel):
     dias_ultimo: float
     dias_supuestos: float
     supuestos: list[str]
+    explicacion: Explicacion | None = Field(
+        default=None,
+        description="Entradas y salida del modelo (solo en el pronóstico de un distrito)",
+    )
 
 
 class DistritoDetalle(Distrito):

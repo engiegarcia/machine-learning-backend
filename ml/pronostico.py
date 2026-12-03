@@ -8,6 +8,9 @@ el mes posterior al último del panel. Dos entradas del mes pronosticado todaví
 * el **número de suministros** (``log_n``): se usa el del último mes.
 
 Ambos son supuestos del pronóstico y la respuesta de la API los declara.
+
+``explicar`` devuelve, para un distrito, los valores exactos que recibe el modelo, los datos del
+distrito de los que se calculan y la salida del modelo (la variación logarítmica pronosticada).
 """
 
 from __future__ import annotations
@@ -99,3 +102,73 @@ def pronosticar(modelo: Pipeline, x: pd.DataFrame) -> list[Pronostico]:
         )
         for (u, f), c, v in zip(x.iterrows(), consumo, dl, strict=True)
     ]
+
+
+@dataclass
+class Entrada:
+    """Una variable de entrada del modelo para un distrito.
+
+    ``valor`` es lo que recibe el pipeline (antes de estandarizar o codificar); ``origen`` son los
+    datos del distrito de los que se calcula, como pares (periodo, valor) en su unidad natural:
+    kWh por suministro activo, días facturados, suministros o proporción de recibos en cero.
+    """
+
+    variable: str
+    categorica: bool
+    valor: float | int | str
+    origen: list[tuple[str, float]]
+
+
+@dataclass
+class Explicacion:
+    entradas: list[Entrada]
+    salida: float
+    """Variación logarítmica pronosticada: ``ln(consumo del mes / consumo del último mes)``."""
+
+
+def _escalar(v: object) -> float | int | str:
+    if isinstance(v, str):
+        return v
+    if isinstance(v, (int, np.integer)):
+        return int(v)
+    return float(v)  # type: ignore[arg-type]
+
+
+def explicar(modelo: Pipeline, serie: pd.DataFrame, x: pd.DataFrame) -> Explicacion:
+    """Entradas del modelo para el mes siguiente de un distrito y su salida.
+
+    Args:
+        modelo: Pipeline entrenado (``entrenar``).
+        serie: Panel con rezagos de **un** distrito (el mismo que usa ``filas_siguiente``).
+        x: Fila del distrito en ``filas_siguiente`` (un ``DataFrame`` de una fila).
+    """
+    if len(x) != 1:
+        raise ValueError("explicar recibe la fila de un solo distrito")
+    fila = x.iloc[0]
+    s = serie.sort_values("fecha")
+    ult, ant, hace11, hace12 = (s.iloc[i] for i in (-1, -2, -12, -13))
+    origen = {
+        "dl_prev": [(ant["PERIODO"], ant["y"]), (ult["PERIODO"], ult["y"])],
+        "dl_seas": [(hace12["PERIODO"], hace12["y"]), (hace11["PERIODO"], hace11["y"])],
+        "dias_ratio": [
+            (ult["PERIODO"], fila["dias_ultimo"]),
+            (fila["periodo"], fila["dias_supuestos"]),
+        ],
+        "log_n": [(ult["PERIODO"], ult["n_sum"])],
+        "p_cero_lag1": [(ult["PERIODO"], ult["p_cero"])],
+    }
+    cat = set(car.categoricas(F))
+    faltan = set(car.numericas(F)) - set(origen)
+    if faltan:  # una variable nueva necesita declarar de qué datos sale
+        raise KeyError(f"sin origen para {sorted(faltan)}")
+    entradas = [
+        Entrada(
+            variable=v,
+            categorica=v in cat,
+            valor=_escalar(fila[v]),
+            origen=[(str(p), float(x)) for p, x in origen.get(v, [])],
+        )
+        for v in car.entradas(F)
+    ]
+    salida = float(modelo.predict(x[car.entradas(F)])[0])
+    return Explicacion(entradas=entradas, salida=salida)
